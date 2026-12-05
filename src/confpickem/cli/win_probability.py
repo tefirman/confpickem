@@ -169,18 +169,24 @@ Examples:
                        help='Use live Vegas odds (requires --odds-api-key or ODDS_API_KEY env var)')
     parser.add_argument('--odds-api-key', '-k', type=str,
                        help='The Odds API key for live odds')
+    parser.add_argument('--odds-source', choices=['vegas', 'espn', 'blend'], default='vegas',
+                       help="Win probability source: 'vegas' (default), 'espn' (ESPN BPI "
+                            "Matchup Predictor, no key needed; implies --live-odds), or 'blend'")
     parser.add_argument('--coin-flip', action='store_true',
                        help='Treat all games as 50-50 (ignore spreads/odds)')
     parser.add_argument('--num-sims', '-n', type=int, default=5000,
                        help='Number of simulations (default: 5000)')
 
     args = parser.parse_args()
+    if args.odds_source != 'vegas':
+        args.live_odds = True
 
     # Determine odds mode
     if args.coin_flip:
         odds_str = "COIN FLIP (50-50)"
     elif args.live_odds:
-        odds_str = "LIVE VEGAS ODDS"
+        odds_str = {"vegas": "LIVE VEGAS ODDS", "espn": "ESPN BPI PREDICTOR",
+                    "blend": "VEGAS/ESPN BLEND"}[args.odds_source]
     else:
         odds_str = "YAHOO ODDS"
 
@@ -219,7 +225,8 @@ Examples:
             enhanced_games = update_odds_with_live_data(
                 yahoo.games,
                 week=args.week,
-                odds_api_key=args.odds_api_key
+                odds_api_key=args.odds_api_key,
+                odds_source=args.odds_source,
             )
 
             live_updates = sum(1 for _, game in enhanced_games.iterrows()
