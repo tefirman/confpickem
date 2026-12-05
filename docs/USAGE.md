@@ -115,7 +115,7 @@ analytical P(win): chalk 0.0054 -> optimized 0.0408
 🏆 OPTIMIZATION RESULTS
 📈 Win Probability:
    🎯 Optimized strategy: 5.1%
-   🎲 Random picks: 1.6%
+   🎲 Your usual style: 1.6%
    💪 Advantage: +3.5 percentage points
 
 OPTIMIZED PICKS:

@@ -884,7 +884,7 @@ def generate_html_report(
     <div class="stat">
       <span class="stat-label">Win Probability</span>
       <span class="stat-value accent">{opt_win*100:.1f}%</span>
-      <span class="stat-sub">vs. <span class="good">{rand_win*100:.1f}%</span> on random picks</span>
+      <span class="stat-sub">vs. <span class="good">{rand_win*100:.1f}%</span> on your usual picks</span>
     </div>
     <div class="stat">
       <span class="stat-label">Optimizer Edge</span>
