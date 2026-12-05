@@ -1203,6 +1203,70 @@ class ConfidencePickEmSimulator:
             'num_sims': len(field['outcomes']),
         }
 
+    def headline_win_probabilities(self, player_name: str, picks: Dict[str, int],
+                                   player_data: pd.DataFrame = None,
+                                   as_of: datetime = None,
+                                   n_outcomes: int = 6000, seed: int = 51,
+                                   max_opponent_types: int = 16,
+                                   n_baseline: int = 64) -> Dict[str, float]:
+        """Analytic win probability of ``picks`` and of the player's usual style.
+
+        Scores on the same field and outcome draws as :meth:`compare_slates`, so
+        the headline number a report leads with agrees with its slate-comparison
+        table for the same slate (the Monte Carlo :meth:`simulate_all` re-draws a
+        noisier opponent field and lands several points higher).
+
+        ``baseline`` is the average win probability of ``n_baseline`` slates drawn
+        from the player's own behavioral model, the way opponents are modeled:
+        each pick is a Bernoulli draw from their ``crowd_following`` Vegas/crowd
+        blend, and confidence follows their ``confidence_following`` ranking, fitted
+        into whatever values are still unspent. (The single most-likely slate isn't
+        used: it's near-chalk, which scores ~0 and says nothing about typical play.)
+
+        Returns ``{'optimized': P(win | picks), 'baseline': mean P(win | style)}``.
+        """
+        from . import analytical as _an
+
+        field = self._build_analytic_field(
+            player_name, n_outcomes, seed, player_data=player_data,
+            as_of=as_of, max_opponent_types=max_opponent_types)
+        games, n = field['games'], field['n']
+        frozen, my_frozen = field['frozen'], field['my_frozen']
+        pwin = field['pwin']
+
+        me = next(p for p in self.players if p.name == player_name)
+        p_home, _, modal_pts = _an.modal_opponent(
+            field['vegas_home'],
+            np.array([g.crowd_home_pick_pct for g in games]),
+            np.array([g.crowd_home_confidence for g in games]),
+            np.array([g.crowd_away_confidence for g in games]),
+            me.crowd_following, me.confidence_following)
+
+        base_pts = np.zeros(n, dtype=int)
+        for i, (_, pts_i) in my_frozen.items():
+            base_pts[i] = pts_i
+        open_idx = [i for i in range(n) if not frozen[i]]
+        unspent = sorted(set(range(1, n + 1)) - {int(base_pts[i]) for i in my_frozen})
+        # rank the open games by the style's confidence, hand out unspent values in order
+        for i, pts in zip(sorted(open_idx, key=lambda i: modal_pts[i]), unspent):
+            base_pts[i] = pts
+
+        rng = np.random.default_rng(seed + 1)
+        base_probs = []
+        for _ in range(n_baseline):
+            base_home = np.zeros(n, dtype=bool)
+            for i, (ph_i, _) in my_frozen.items():
+                base_home[i] = ph_i
+            for i in open_idx:
+                base_home[i] = rng.random() < p_home[i]
+            base_probs.append(float(pwin.per_outcome(base_home, base_pts).mean()))  # type: ignore[attr-defined]
+
+        opt_home, opt_pts = self._slate_vectors('optimized', picks, field)
+        return {
+            'optimized': float(pwin.per_outcome(opt_home, opt_pts).mean()),  # type: ignore[attr-defined]
+            'baseline': float(np.mean(base_probs)),
+        }
+
     def _slate_vectors(self, label, picks, field):
         """Validate a slate and return ``(pick_home[n], points[n])`` with this
         player's frozen-game picks filled in."""

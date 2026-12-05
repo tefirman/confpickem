@@ -1253,3 +1253,28 @@ def test_optimize_picks_analytic_as_of_before_kickoff_is_a_noop(midweek_simulato
         player_data=sim.player_data,
     )
     assert early == plain
+
+
+# headline_win_probabilities
+# ---------------------------------------------------------------------------
+
+
+def test_headline_matches_compare_slates_for_same_slate(analytic_simulator):
+    """The headline number must equal the slate-comparison table's for one slate."""
+    slate = {"SF": 4, "KC": 3, "BAL": 2, "BUF": 1}
+    headline = analytic_simulator.headline_win_probabilities(
+        "Me", slate, n_outcomes=3000, seed=5
+    )
+    table = analytic_simulator.compare_slates("Me", {"s": slate}, n_outcomes=3000, seed=5)
+    assert headline["optimized"] == pytest.approx(float(table["win_probability"].iloc[0]))
+
+
+def test_headline_baseline_is_a_valid_probability_and_differs_from_optimized(analytic_simulator):
+    optimal = analytic_simulator.optimize_picks_analytic(
+        "Me", iterations=80, restarts=2, n_outcomes=2000, seed=1
+    )
+    headline = analytic_simulator.headline_win_probabilities(
+        "Me", optimal, n_outcomes=2000, seed=1
+    )
+    assert 0.0 <= headline["baseline"] <= 1.0
+    assert headline["optimized"] > headline["baseline"]
