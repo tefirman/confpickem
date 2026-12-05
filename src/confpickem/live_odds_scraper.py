@@ -37,6 +37,33 @@ def devig_moneyline_pair(home_odds: float, away_odds: float) -> float:
 
 DEFAULT_MARKETS = 'h2h,spreads,totals'
 
+# Odds API full names / ESPN abbreviations -> Yahoo's team names
+TEAM_NAME_MAPPING = {
+    # Full team names from Odds API -> Yahoo Title Case
+    'Arizona Cardinals': 'Ari', 'Atlanta Falcons': 'Atl', 'Baltimore Ravens': 'Bal', 'Buffalo Bills': 'Buf',
+    'Carolina Panthers': 'Car', 'Chicago Bears': 'Chi', 'Cincinnati Bengals': 'Cin', 'Cleveland Browns': 'Cle',
+    'Dallas Cowboys': 'Dal', 'Denver Broncos': 'Den', 'Detroit Lions': 'Det', 'Green Bay Packers': 'GB',
+    'Houston Texans': 'Hou', 'Indianapolis Colts': 'Ind', 'Jacksonville Jaguars': 'Jax', 'Kansas City Chiefs': 'KC',
+    'Los Angeles Chargers': 'LAC', 'Los Angeles Rams': 'LAR', 'Las Vegas Raiders': 'LV', 'Miami Dolphins': 'Mia',
+    'Minnesota Vikings': 'Min', 'New England Patriots': 'NE', 'New Orleans Saints': 'NO', 'New York Giants': 'NYG',
+    'New York Jets': 'NYJ', 'Philadelphia Eagles': 'Phi', 'Pittsburgh Steelers': 'Pit', 'Seattle Seahawks': 'Sea',
+    'San Francisco 49ers': 'SF', 'Tampa Bay Buccaneers': 'TB', 'Tennessee Titans': 'Ten', 'Washington Commanders': 'Was',
+    # Abbreviations from ESPN/other sources -> Yahoo Title Case
+    'ARI': 'Ari', 'ATL': 'Atl', 'BAL': 'Bal', 'BUF': 'Buf',
+    'CAR': 'Car', 'CHI': 'Chi', 'CIN': 'Cin', 'CLE': 'Cle',
+    'DAL': 'Dal', 'DEN': 'Den', 'DET': 'Det', 'GB': 'GB',
+    'HOU': 'Hou', 'IND': 'Ind', 'JAX': 'Jax', 'KC': 'KC',
+    'LAC': 'LAC', 'LAR': 'LAR', 'LV': 'LV', 'MIA': 'Mia',
+    'MIN': 'Min', 'NE': 'NE', 'NO': 'NO', 'NYG': 'NYG',
+    'NYJ': 'NYJ', 'PHI': 'Phi', 'PIT': 'Pit', 'SEA': 'Sea',
+    'SF': 'SF', 'TB': 'TB', 'TEN': 'Ten', 'WSH': 'Was',
+    # Handle potential variations
+    'WAS': 'Was', 'ARZ': 'Ari'
+}
+
+ODDS_SOURCES = ('vegas', 'espn', 'blend')
+ESPN_SOURCE = 'ESPN_BPI'
+
 
 class LiveOddsScraper:
     """Scrapes live NFL odds from multiple sources"""
@@ -44,6 +71,8 @@ class LiveOddsScraper:
     def __init__(self, odds_api_key: Optional[str] = None, markets: str = DEFAULT_MARKETS):
         # ESPN API (for game schedule/scores)
         self.espn_base_url = "https://site.api.espn.com/apis/site/v2/sports/football/nfl"
+        # ESPN core API (BPI matchup predictor)
+        self.espn_core_url = "https://sports.core.api.espn.com/v2/sports/football/leagues/nfl"
 
         # The Odds API (for betting odds)
         self.odds_api_key = odds_api_key or os.getenv('ODDS_API_KEY')
@@ -301,6 +330,94 @@ class LiveOddsScraper:
             logger.warning("Error parsing Odds API game: %s", e)
             return None
 
+    def get_espn_predictor(self, week: Optional[int] = None) -> pd.DataFrame:
+        """
+        ESPN BPI "Matchup Predictor" home win probabilities for an NFL week.
+
+        BPI is a team-strength model (refreshed roughly daily), not a betting market:
+        no vig to remove, but it also doesn't price in late injury/weather news the way
+        a closing line does. It is only published for games that haven't finished, so
+        completed games are simply absent. Free and unauthenticated.
+
+        Returns:
+            DataFrame with home_team, away_team (Yahoo names), espn_home_win_prob (0-1),
+            kickoff_time. Empty if ESPN is unreachable -- callers fall back to Vegas/Yahoo.
+        """
+        try:
+            params = {'seasontype': 2}
+            if week is not None:
+                params['week'] = week
+            response = self.session.get(f"{self.espn_base_url}/scoreboard", params=params, timeout=15)
+            response.raise_for_status()
+            events = response.json().get('events', [])
+        except Exception as e:
+            logger.warning("ESPN scoreboard request failed: %s", e)
+            return pd.DataFrame()
+
+        rows = []
+        for event in events:
+            try:
+                comp = event['competitions'][0]
+                teams = {c['homeAway']: c['team']['abbreviation'] for c in comp['competitors']}
+                if comp['status']['type'].get('completed'):
+                    continue
+                url = f"{self.espn_core_url}/events/{event['id']}/competitions/{event['id']}/predictor"
+                response = self.session.get(url, timeout=15)
+                response.raise_for_status()
+                stats = {s['name']: s['value']
+                         for s in response.json()['homeTeam']['statistics']}
+                rows.append({
+                    'home_team': TEAM_NAME_MAPPING.get(teams['home'], teams['home']),
+                    'away_team': TEAM_NAME_MAPPING.get(teams['away'], teams['away']),
+                    'espn_home_win_prob': float(stats['gameProjection']) / 100.0,
+                    'kickoff_time': pd.to_datetime(event['date']),
+                })
+            except Exception as e:
+                logger.warning("ESPN predictor unavailable for event %s: %s", event.get('id'), e)
+
+        logger.info("Retrieved ESPN predictor for %d games", len(rows))
+        return pd.DataFrame(rows)
+
+    def apply_espn_predictor(
+        self, games: pd.DataFrame, espn: Optional[pd.DataFrame] = None,
+        odds_source: str = 'vegas', week: Optional[int] = None,
+    ) -> pd.DataFrame:
+        """
+        Attach ESPN's win probability to a Yahoo-format games frame.
+
+        Always adds espn_win_prob (the *betting favorite's* chance, matching win_prob's
+        frame; NaN where ESPN has no number). With odds_source='espn' it replaces win_prob
+        where available; 'blend' averages it with the existing win_prob; 'vegas' leaves
+        win_prob alone so ESPN is comparison-only. Games ESPN can't price keep their
+        existing win_prob and live_odds_source.
+        """
+        if odds_source not in ODDS_SOURCES:
+            raise ValueError(f"odds_source must be one of {ODDS_SOURCES}, got {odds_source!r}")
+        if espn is None:
+            espn = self.get_espn_predictor(week)
+
+        out = games.copy()
+        out['espn_win_prob'] = float('nan')
+        if espn.empty:
+            return out
+
+        by_teams = {frozenset((r.home_team, r.away_team)): r for r in espn.itertuples()}
+        for idx, g in out.iterrows():
+            row = by_teams.get(frozenset((g['favorite'], g['underdog'])))
+            if row is None:
+                continue
+            # espn_home_win_prob belongs to row.home_team; re-express for the favorite
+            fav_prob = (row.espn_home_win_prob if row.home_team == g['favorite']
+                        else 1.0 - row.espn_home_win_prob)
+            out.at[idx, 'espn_win_prob'] = fav_prob
+            if odds_source == 'espn':
+                out.at[idx, 'win_prob'] = fav_prob
+                out.at[idx, 'live_odds_source'] = ESPN_SOURCE
+            elif odds_source == 'blend':
+                out.at[idx, 'win_prob'] = (g['win_prob'] + fav_prob) / 2.0
+                out.at[idx, 'live_odds_source'] = f"{g.get('live_odds_source', 'Yahoo_Fallback')}+{ESPN_SOURCE}"
+        return out
+
     def update_yahoo_odds(self, yahoo_games: pd.DataFrame, live_odds: Optional[pd.DataFrame] = None) -> pd.DataFrame:
         """
         Update Yahoo games DataFrame with live odds data
@@ -321,33 +438,10 @@ class LiveOddsScraper:
             fallback['live_odds_source'] = 'Yahoo_Fallback'
             return fallback
 
-        # Create team name mapping from Odds API (full names or abbreviations) to Yahoo (Title Case)
-        team_name_mapping = {
-            # Full team names from Odds API -> Yahoo Title Case
-            'Arizona Cardinals': 'Ari', 'Atlanta Falcons': 'Atl', 'Baltimore Ravens': 'Bal', 'Buffalo Bills': 'Buf',
-            'Carolina Panthers': 'Car', 'Chicago Bears': 'Chi', 'Cincinnati Bengals': 'Cin', 'Cleveland Browns': 'Cle',
-            'Dallas Cowboys': 'Dal', 'Denver Broncos': 'Den', 'Detroit Lions': 'Det', 'Green Bay Packers': 'GB',
-            'Houston Texans': 'Hou', 'Indianapolis Colts': 'Ind', 'Jacksonville Jaguars': 'Jax', 'Kansas City Chiefs': 'KC',
-            'Los Angeles Chargers': 'LAC', 'Los Angeles Rams': 'LAR', 'Las Vegas Raiders': 'LV', 'Miami Dolphins': 'Mia',
-            'Minnesota Vikings': 'Min', 'New England Patriots': 'NE', 'New Orleans Saints': 'NO', 'New York Giants': 'NYG',
-            'New York Jets': 'NYJ', 'Philadelphia Eagles': 'Phi', 'Pittsburgh Steelers': 'Pit', 'Seattle Seahawks': 'Sea',
-            'San Francisco 49ers': 'SF', 'Tampa Bay Buccaneers': 'TB', 'Tennessee Titans': 'Ten', 'Washington Commanders': 'Was',
-            # Abbreviations from ESPN/other sources -> Yahoo Title Case
-            'ARI': 'Ari', 'ATL': 'Atl', 'BAL': 'Bal', 'BUF': 'Buf',
-            'CAR': 'Car', 'CHI': 'Chi', 'CIN': 'Cin', 'CLE': 'Cle',
-            'DAL': 'Dal', 'DEN': 'Den', 'DET': 'Det', 'GB': 'GB',
-            'HOU': 'Hou', 'IND': 'Ind', 'JAX': 'Jax', 'KC': 'KC',
-            'LAC': 'LAC', 'LAR': 'LAR', 'LV': 'LV', 'MIA': 'Mia',
-            'MIN': 'Min', 'NE': 'NE', 'NO': 'NO', 'NYG': 'NYG',
-            'NYJ': 'NYJ', 'PHI': 'Phi', 'PIT': 'Pit', 'SEA': 'Sea',
-            'SF': 'SF', 'TB': 'TB', 'TEN': 'Ten', 'WSH': 'Was',
-            # Handle potential variations
-            'WAS': 'Was', 'ARZ': 'Ari'
-        }
 
         def normalize_team_name(team_name):
             """Normalize team name to Yahoo format"""
-            return team_name_mapping.get(team_name, team_name)
+            return TEAM_NAME_MAPPING.get(team_name, team_name)
 
         updated_games = yahoo_games.copy()
         matches_found = 0
@@ -476,7 +570,7 @@ def get_live_nfl_odds(week: Optional[int] = None, odds_api_key: Optional[str] = 
     return scraper.get_live_odds(week)
 
 
-def update_odds_with_live_data(yahoo_games: pd.DataFrame, week: Optional[int] = None, odds_api_key: Optional[str] = None, markets: str = DEFAULT_MARKETS) -> pd.DataFrame:
+def update_odds_with_live_data(yahoo_games: pd.DataFrame, week: Optional[int] = None, odds_api_key: Optional[str] = None, markets: str = DEFAULT_MARKETS, odds_source: str = 'vegas', compare_espn: bool = False) -> pd.DataFrame:
     """
     Convenience function to update Yahoo odds with live data
 
@@ -484,10 +578,20 @@ def update_odds_with_live_data(yahoo_games: pd.DataFrame, week: Optional[int] = 
         yahoo_games: DataFrame from YahooPickEm.games
         week: NFL week number (if None, uses current week)
         odds_api_key: The Odds API key (optional, can use environment variable)
+        odds_source: 'vegas' (default), 'espn' (ESPN BPI predictor replaces win_prob),
+            or 'blend' (average of the two). ESPN needs no API key.
+        compare_espn: with odds_source='vegas', still attach an espn_win_prob column for
+            side-by-side comparison without changing win_prob.
 
     Returns:
         Updated DataFrame with live odds
     """
     scraper = LiveOddsScraper(odds_api_key=odds_api_key, markets=markets)
-    live_odds = scraper.get_live_odds(week, yahoo_games=yahoo_games)
-    return scraper.update_yahoo_odds(yahoo_games, live_odds)
+    if odds_source == 'espn':
+        live_odds = pd.DataFrame()  # don't spend Odds API credits on a source we'll overwrite
+    else:
+        live_odds = scraper.get_live_odds(week, yahoo_games=yahoo_games)
+    updated = scraper.update_yahoo_odds(yahoo_games, live_odds)
+    if odds_source != 'vegas' or compare_espn:
+        updated = scraper.apply_espn_predictor(updated, odds_source=odds_source, week=week)
+    return updated

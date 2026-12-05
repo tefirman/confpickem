@@ -42,6 +42,43 @@ from src.confpickem.confidence_pickem_sim import ConfidencePickEmSimulator, Play
 from src.confpickem.html_report import generate_html_report, generate_locked_board_html_report
 
 
+def espn_comparison_lines(games, indent: str = "") -> list:
+    """Vegas-vs-ESPN BPI win probabilities per game, from the favorite's side.
+
+    `games` is the frame from update_odds_with_live_data with an espn_win_prob column.
+    The "Vegas/Yahoo" column is whatever win_prob held before ESPN touched it, so it is
+    only recoverable when odds_source was 'vegas' (comparison-only); otherwise the
+    column is win_prob as used and the source tag says which feed it came from.
+    """
+    lines = [
+        f"{indent}{'Favorite':<10}{'Underdog':<10}{'In use':>8}{'ESPN':>8}{'Diff':>8}  Source",
+        f"{indent}{'-' * 60}",
+    ]
+    for _, g in games.iterrows():
+        espn = g.get("espn_win_prob")
+        if pd.isna(espn):
+            lines.append(
+                f"{indent}{g['favorite']:<10}{g['underdog']:<10}{g['win_prob']:>8.1%}"
+                f"{'n/a':>8}{'':>8}  {g.get('live_odds_source', '')}"
+            )
+            continue
+        lines.append(
+            f"{indent}{g['favorite']:<10}{g['underdog']:<10}{g['win_prob']:>8.1%}"
+            f"{espn:>8.1%}{(espn - g['win_prob']) * 100:>+7.1f}p  {g.get('live_odds_source', '')}"
+        )
+    both = games.dropna(subset=["espn_win_prob"])
+    if len(both):
+        mad = ((both["espn_win_prob"] - both["win_prob"]).abs().mean()) * 100
+        lines.append(f"{indent}Mean |ESPN - in use|: {mad:.1f} pp over {len(both)} games")
+    return lines
+
+
+def print_espn_comparison(games) -> None:
+    print("\n📊 ESPN BPI vs. win probability in use (favorite's side):")
+    for line in espn_comparison_lines(games, indent="   "):
+        print(line)
+
+
 def comparison_lines(comparison_df, indent: str = "") -> list:
     """Render the ``--compare-slate`` table; adds the dollar columns when the
     comparison carries them (``compare_slates(season_standings=...)``)."""
@@ -355,6 +392,20 @@ Examples:
     )
     parser.add_argument("--odds-api-key", "-k", type=str, help="The Odds API key for live odds")
     parser.add_argument(
+        "--odds-source",
+        choices=["vegas", "espn", "blend"],
+        default="vegas",
+        help="Where win probabilities come from: 'vegas' (default, needs --live-odds), "
+        "'espn' (ESPN BPI Matchup Predictor, no API key; implies --live-odds), or "
+        "'blend' (average of both)",
+    )
+    parser.add_argument(
+        "--compare-espn",
+        action="store_true",
+        help="Print Vegas vs ESPN BPI win probabilities side by side without changing "
+        "the probabilities used (implies --live-odds)",
+    )
+    parser.add_argument(
         "--fast",
         action="store_true",
         help="Quicker, rougher pass for the --greedy optimizer "
@@ -473,6 +524,8 @@ Examples:
     )
 
     args = parser.parse_args()
+    if args.odds_source != "vegas" or args.compare_espn:
+        args.live_odds = True
 
     # --analytic is now the default; accept it for back-compat but note it.
     if args.analytic and not (args.greedy or args.hill_climb):
@@ -599,9 +652,13 @@ Examples:
         live_updates = 0
 
         if args.live_odds:
-            print(f"\n🔄 Fetching live Vegas odds...")
+            print(f"\n🔄 Fetching live odds (source: {args.odds_source})...")
             enhanced_games = update_odds_with_live_data(
-                yahoo.games, week=args.week, odds_api_key=args.odds_api_key
+                yahoo.games,
+                week=args.week,
+                odds_api_key=args.odds_api_key,
+                odds_source=args.odds_source,
+                compare_espn=args.compare_espn,
             )
 
             # Count updates
@@ -610,7 +667,9 @@ Examples:
                 for _, game in enhanced_games.iterrows()
                 if game.get("live_odds_source", "Yahoo_Fallback") != "Yahoo_Fallback"
             )
-            print(f"💡 Updated {live_updates}/{len(enhanced_games)} games with live Vegas odds")
+            print(f"💡 Updated {live_updates}/{len(enhanced_games)} games with live odds")
+            if "espn_win_prob" in enhanced_games.columns:
+                print_espn_comparison(enhanced_games)
 
         # Show game status
         completed_games = [r for r in yahoo.results if r["winner"]]
@@ -1342,7 +1401,10 @@ Examples:
 
                 # Save results
                 mode_suffix = "MidWeek" if args.mode == "midweek" else "BeginningWeek"
-                odds_suffix = "_LiveOdds" if args.live_odds else ""
+                odds_suffix = (
+                    "_LiveOdds" if args.live_odds and args.odds_source == "vegas"
+                    else f"_{args.odds_source.capitalize()}Odds" if args.live_odds else ""
+                )
                 fast_suffix = "_Fast" if args.fast else ""
                 algo_suffix = {
                     "analytic": "_Analytic",

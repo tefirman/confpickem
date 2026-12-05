@@ -50,6 +50,8 @@ python src/confpickem/cli/optimize.py --week 10 --mode beginning --greedy --fast
 --league-id, -l    Yahoo league ID (default: 11465)
 --mode, -m         'beginning' or 'midweek' (required)
 --live-odds        Use live Vegas odds
+--odds-source      vegas (default) | espn (BPI predictor, no key) | blend
+--compare-espn     Show Vegas vs ESPN win probabilities side by side (optimize.py)
 --odds-api-key, -k The Odds API key
 --greedy           Use the old greedy optimizer instead of the analytical default
 --hill-climb       Use the simulation hill-climb optimizer (slow; robustness report)
