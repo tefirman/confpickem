@@ -1082,14 +1082,31 @@ Examples:
                 opt_win = optimal_stats["win_pct"][selected]
                 rand_win = random_stats["win_pct"][selected]
 
+                # Lead with the analytic P(win) -- the same calculation the optimizer
+                # maximizes and --compare-slate scores with -- so the headline matches
+                # the comparison table. The Monte Carlo above re-draws a noisier opponent
+                # field and runs several points higher; it still feeds the standings table.
+                try:
+                    headline = simulator.headline_win_probabilities(
+                        selected,
+                        optimal_picks,
+                        player_data=yahoo.players if args.mode == "midweek" else None,
+                        as_of=datetime.now() if args.mode == "midweek" else None,
+                        n_outcomes=args.an_outcomes,
+                    )
+                    opt_win, rand_win = headline["optimized"], headline["baseline"]
+                except Exception as e:
+                    print(f"   ⚠️  Analytic win probability unavailable ({e}); using Monte Carlo")
+
                 print(f"📈 Win Probability:")
                 print(f"   🎯 Optimized strategy: {opt_win:.1%}")
-                print(f"   🎲 Random picks: {rand_win:.1%}")
+                print(f"   🎲 Your usual style: {rand_win:.1%}")
                 print(f"   💪 Advantage: +{(opt_win - rand_win)*100:.1f} percentage points")
 
                 # Show simulated final standings
                 print(f"\n📊 SIMULATED FINAL STANDINGS (with your optimized picks):")
-                print(f"   Based on {num_sims:,} simulations of remaining games")
+                print(f"   Based on {num_sims:,} Monte Carlo simulations of remaining games")
+                print("   (Win % here is a noisier, higher estimate than the analytic one above)")
                 print()
 
                 # Calculate number of remaining games to determine what portion is projected
