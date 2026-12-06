@@ -180,3 +180,76 @@ class TestLiveOddsScraper:
         assert 'original_spread' in result.columns
         assert result.iloc[0]['original_spread'] == 7.0  # Original preserved
         assert result.iloc[0]['live_spread'] == 6.5  # Live odds applied
+
+class TestEspnPredictor:
+    """ESPN BPI Matchup Predictor integration (network mocked)"""
+
+    @staticmethod
+    def _games():
+        # Yahoo frame: DET is the betting favorite, ATL is home (underdog)
+        return pd.DataFrame([{
+            'favorite': 'Det', 'underdog': 'Atl', 'win_prob': 0.70, 'home_favorite': False,
+            'live_odds_source': 'Yahoo_Fallback',
+        }])
+
+    @staticmethod
+    def _espn(home_prob=0.195):
+        return pd.DataFrame([{
+            'home_team': 'Atl', 'away_team': 'Det',
+            'espn_home_win_prob': home_prob, 'kickoff_time': pd.Timestamp('2026-12-06', tz='UTC'),
+        }])
+
+    def test_comparison_only_keeps_win_prob(self):
+        out = LiveOddsScraper().apply_espn_predictor(self._games(), self._espn(), 'vegas')
+        assert out.at[0, 'win_prob'] == 0.70
+        assert out.at[0, 'espn_win_prob'] == pytest.approx(0.805)  # favorite = away team
+
+    def test_espn_source_replaces_win_prob(self):
+        out = LiveOddsScraper().apply_espn_predictor(self._games(), self._espn(), 'espn')
+        assert out.at[0, 'win_prob'] == pytest.approx(0.805)
+        assert out.at[0, 'live_odds_source'] == 'ESPN_BPI'
+
+    def test_blend_averages(self):
+        out = LiveOddsScraper().apply_espn_predictor(self._games(), self._espn(), 'blend')
+        assert out.at[0, 'win_prob'] == pytest.approx((0.70 + 0.805) / 2)
+
+    def test_unpriced_game_keeps_existing(self):
+        out = LiveOddsScraper().apply_espn_predictor(self._games(), pd.DataFrame(), 'espn')
+        assert out.at[0, 'win_prob'] == 0.70
+        assert pd.isna(out.at[0, 'espn_win_prob'])
+        assert out.at[0, 'live_odds_source'] == 'Yahoo_Fallback'
+
+    def test_bad_source_rejected(self):
+        with pytest.raises(ValueError):
+            LiveOddsScraper().apply_espn_predictor(self._games(), self._espn(), 'nope')
+
+    def test_get_espn_predictor_parses_and_skips_completed(self):
+        scoreboard = {'events': [
+            {'id': '1', 'date': '2026-12-06T18:00Z',
+             'competitions': [{'status': {'type': {'completed': False}}, 'competitors': [
+                 {'homeAway': 'home', 'team': {'abbreviation': 'ATL'}},
+                 {'homeAway': 'away', 'team': {'abbreviation': 'DET'}}]}]},
+            {'id': '2', 'date': '2026-12-03T18:00Z',
+             'competitions': [{'status': {'type': {'completed': True}}, 'competitors': [
+                 {'homeAway': 'home', 'team': {'abbreviation': 'LAR'}},
+                 {'homeAway': 'away', 'team': {'abbreviation': 'KC'}}]}]},
+        ]}
+        predictor = {'homeTeam': {'statistics': [{'name': 'gameProjection', 'value': 19.505}]}}
+
+        class Resp:
+            def __init__(self, payload): self.payload = payload
+            def raise_for_status(self): pass
+            def json(self): return self.payload
+
+        scraper = LiveOddsScraper()
+        with patch.object(scraper.session, 'get',
+                          side_effect=[Resp(scoreboard), Resp(predictor)]) as get:
+            df = scraper.get_espn_predictor(14)
+        assert get.call_count == 2  # completed game never hits the predictor endpoint
+        assert list(df['home_team']) == ['Atl'] and list(df['away_team']) == ['Det']
+        assert df.at[0, 'espn_home_win_prob'] == pytest.approx(0.19505)
+
+    def test_get_espn_predictor_network_failure_is_empty(self):
+        scraper = LiveOddsScraper()
+        with patch.object(scraper.session, 'get', side_effect=RuntimeError('boom')):
+            assert scraper.get_espn_predictor(14).empty
